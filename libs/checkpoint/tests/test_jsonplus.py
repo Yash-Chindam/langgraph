@@ -12,7 +12,7 @@ import uuid
 from collections import deque
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
-from enum import Enum
+from enum import Enum, IntEnum
 from ipaddress import IPv4Address
 from zoneinfo import ZoneInfo
 
@@ -97,6 +97,11 @@ class MyDataclassWSlots:
 class MyEnum(Enum):
     FOO = "foo"
     BAR = "bar"
+
+
+class MyIntEnum(IntEnum):
+    SMALL = 1
+    OUT_OF_RANGE = 2**70
 
 
 @dataclasses_json.dataclass_json
@@ -348,6 +353,54 @@ def test_serde_jsonplus_json_mode_round_trips_big_integers() -> None:
     serde = JsonPlusSerializer(__unpack_ext_hook__=_msgpack_ext_hook_to_json)
 
     assert serde.loads_typed(serde.dumps_typed(value)) == value
+
+
+def test_serde_jsonplus_in_range_integers_keep_native_encoding() -> None:
+    """In-range integers must keep msgpack's native encoding.
+
+    Existing checkpoints were written before ``EXT_BIG_INT`` existed, so any
+    integer that already fitted natively has to serialize to exactly the same
+    bytes as before. Decoding without an ``ext_hook`` proves the payload does
+    not depend on the new extension.
+    """
+    serde = JsonPlusSerializer()
+
+    for value in (0, 1, -1, 42, 2**63 - 1, 2**63, 2**64 - 1, -(2**63)):
+        type_, payload = serde.dumps_typed(value)
+
+        assert type_ == "msgpack"
+        assert payload == ormsgpack.packb(value)
+        assert ormsgpack.unpackb(payload) == value
+
+    # The first out-of-range value on each side does need the extension.
+    for value in (2**64, -(2**63) - 1):
+        _, payload = serde.dumps_typed(value)
+
+        with pytest.raises(ValueError, match="ext_hook"):
+            ormsgpack.unpackb(payload)
+        assert serde.loads_typed(("msgpack", payload)) == value
+
+
+def test_serde_jsonplus_big_integers_do_not_capture_bool_or_int_enum() -> None:
+    """``bool`` and ``IntEnum`` must not be swallowed by the big-integer branch.
+
+    ``isinstance(True, int)`` is true and ``IntEnum`` members are ``int``
+    subclasses, so both could be mistaken for integers and lose their type.
+    """
+    serde = JsonPlusSerializer()
+
+    for value in (True, False):
+        restored = serde.loads_typed(serde.dumps_typed(value))
+
+        assert restored is value
+
+    enum_serde = JsonPlusSerializer(allowed_msgpack_modules=[MyIntEnum])
+
+    for member in (MyIntEnum.SMALL, MyIntEnum.OUT_OF_RANGE):
+        restored = enum_serde.loads_typed(enum_serde.dumps_typed(member))
+
+        assert isinstance(restored, MyIntEnum)
+        assert restored is member
 
 
 def test_serde_jsonplus_bytes() -> None:
